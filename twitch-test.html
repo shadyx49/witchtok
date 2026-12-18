@@ -11,11 +11,15 @@
     .row { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.9rem; align-items: center; }
     button { padding: 0.55rem 0.9rem; border: 0; border-radius: 4px; background: #9146ff; color: #fff; cursor: pointer; font-weight: 600; }
     button.secondary { background: #333; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 1rem; margin-top: 1.25rem; }
     .card { background: #181818; border: 1px solid #333; border-radius: 8px; padding: 0.75rem; }
     .card h3 { margin: 0 0 0.4rem; font-size: 0.95rem; }
     .meta { font-size: 0.8rem; color: #aaa; margin-bottom: 0.5rem; }
     iframe { width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: 4px; background: #000; }
+    .pager { display: flex; justify-content: center; align-items: center; gap: 1rem; margin-top: 1.5rem; }
+    .pager button { font-size: 1.1rem; padding: 0.45rem 1rem; }
+    .pager-info { font-size: 0.9rem; color: #ccc; min-width: 120px; text-align: center; }
     pre { background: #181818; border: 1px solid #333; padding: 1rem; border-radius: 6px; overflow: auto; white-space: pre-wrap; margin-top: 1rem; }
   </style>
 </head>
@@ -32,19 +36,34 @@
   </div>
 
   <div id="clipsGrid" class="grid"></div>
+
+  <nav class="pager" aria-label="Clip pages">
+    <button id="prevPageBtn" class="secondary" type="button" disabled aria-label="Previous page">&#8592;</button>
+    <span id="pageInfo" class="pager-info">Page 0 / 0</span>
+    <button id="nextPageBtn" type="button" disabled aria-label="Next page">&#8594;</button>
+  </nav>
+
   <pre id="out">Loading...</pre>
 
   <script>
     const CLIENT_ID = "nlissnjk9rgz5v7pi21jvhoegfuh3h";
     const AUTH_KEY = "witchtok_smoke_test_v1";
     const SEEN_KEY = "witchtok_seen_clips_v1";
-    const MAX_EMBEDDED_CLIPS = 6;
-    const CLIPS_PER_CHANNEL = 5;
-    const FOLLOWED_LIMIT = 20;
+    const MAX_EMBEDDED_CLIPS = 8;
+    const CLIPS_PER_CHANNEL = 8;
+    const FOLLOWED_LIMIT = 40;
+    const SCORE_GRAVITY = 1.5;
+    const LOOKBACK_DAYS = 30;
 
     const out = document.getElementById("out");
     const grid = document.getElementById("clipsGrid");
     const historyBadge = document.getElementById("historyBadge");
+    const prevPageBtn = document.getElementById("prevPageBtn");
+    const nextPageBtn = document.getElementById("nextPageBtn");
+    const pageInfo = document.getElementById("pageInfo");
+
+    let rankedPool = [];
+    let currentPage = 0;
 
     const log = (label, data) => {
       out.textContent = (out.textContent === "Loading..." ? "" : out.textContent)
@@ -77,7 +96,6 @@
     let seenClips = loadSeenSet();
     saveSeenSet(seenClips);
 
-    // Capture token if it arrives in the hash, without showing any auth UI
     if (window.location.hash.includes("access_token=")) {
       const tok = new URLSearchParams(window.location.hash.slice(1)).get("access_token");
       if (tok) {
@@ -114,6 +132,7 @@
       seenClips = new Set();
       saveSeenSet(seenClips);
       out.textContent = "Cleared seen clip history.";
+      loadFeed();
     });
 
     function buildClipEmbedUrl(clip) {
@@ -125,25 +144,86 @@
       return url.toString();
     }
 
-    // Pool clips across followed streamers, deduplicate, filter seen, and sort by view_count desc
+    function scoreClip(clip, gravity = SCORE_GRAVITY) {
+      const views = Math.max(0, clip.view_count || 0);
+      const createdMs = Date.parse(clip.created_at || "");
+      const ageHours = Number.isFinite(createdMs)
+        ? Math.max(0, (Date.now() - createdMs) / 36e5)
+        : 720;
+      return Math.log10(views + 1) / Math.pow(ageHours + 2, gravity);
+    }
+
     function rankClipPool(clips, seenSet) {
       const byId = new Map();
       for (const clip of clips) {
         if (!clip || !clip.id || seenSet.has(clip.id)) continue;
         if (!byId.has(clip.id)) byId.set(clip.id, clip);
       }
-      return [...byId.values()].sort((a, b) => (b.view_count || 0) - (a.view_count || 0));
+      return [...byId.values()].sort((a, b) => scoreClip(b) - scoreClip(a));
     }
 
-    async function loadFeed() {
-      out.textContent = "Loading...";
+    function renderPage(pageIndex) {
+      const totalPages = Math.max(1, Math.ceil(rankedPool.length / MAX_EMBEDDED_CLIPS));
+      currentPage = Math.max(0, Math.min(pageIndex, totalPages - 1));
+
       grid.innerHTML = "";
       visibleClipIds.clear();
       observer.disconnect();
 
+      if (rankedPool.length === 0) {
+        pageInfo.textContent = "Page 0 / 0";
+        prevPageBtn.disabled = true;
+        nextPageBtn.disabled = true;
+        grid.innerHTML = `<div class="card"><h3>No unseen clips in current pool</h3><div class="meta">Try Reload Feed or Clear Seen History.</div></div>`;
+        return;
+      }
+
+      const start = currentPage * MAX_EMBEDDED_CLIPS;
+      const pageClips = rankedPool.slice(start, start + MAX_EMBEDDED_CLIPS);
+
+      for (const clip of pageClips) {
+        const s = scoreClip(clip).toFixed(4);
+        const card = document.createElement("div");
+        card.className = "card";
+        card.dataset.clipId = clip.id;
+        card.innerHTML = `
+          <h3>${clip.broadcaster_name} — ${clip.title}</h3>
+          <div class="meta">Score: ${s} | Views: ${clip.view_count} | ID: ${clip.id}</div>
+          <iframe src="${buildClipEmbedUrl(clip)}" allowfullscreen></iframe>
+        `;
+        grid.appendChild(card);
+        visibleClipIds.add(clip.id);
+        observer.observe(card);
+      }
+
+      pageInfo.textContent = `Page ${currentPage + 1} / ${totalPages}`;
+      prevPageBtn.disabled = currentPage === 0;
+      nextPageBtn.disabled = currentPage >= totalPages - 1;
+    }
+
+    prevPageBtn.addEventListener("click", () => {
+      renderPage(currentPage - 1);
+      grid.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+
+    nextPageBtn.addEventListener("click", () => {
+      renderPage(currentPage + 1);
+      grid.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+
+    async function loadFeed() {
+      out.textContent = "Loading...";
+      grid.innerHTML = "";
+      rankedPool = [];
+      currentPage = 0;
+      prevPageBtn.disabled = true;
+      nextPageBtn.disabled = true;
+      pageInfo.textContent = "Loading...";
+
       const tok = getSavedToken();
       if (!tok) {
         out.textContent = "[ERR] No saved token found in localStorage.";
+        pageInfo.textContent = "Page 0 / 0";
         return;
       }
 
@@ -163,12 +243,12 @@
       const channels = folJson.data || [];
       log("FOLLOWS", channels.map(c => c.broadcaster_login));
 
+      const startedAt = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
+
       const poolResponses = await Promise.all(
         channels.map(async (ch) => {
-          const res = await fetch(
-            `https://api.twitch.tv/helix/clips?broadcaster_id=${encodeURIComponent(ch.broadcaster_id)}&first=${CLIPS_PER_CHANNEL}`,
-            { headers }
-          );
+          const url = `https://api.twitch.tv/helix/clips?broadcaster_id=${encodeURIComponent(ch.broadcaster_id)}&first=${CLIPS_PER_CHANNEL}&started_at=${encodeURIComponent(startedAt)}`;
+          const res = await fetch(url, { headers });
           if (!res.ok) {
             log(`CLIPS ${ch.broadcaster_login} ${res.status}`, await res.text().catch(() => ""));
             return [];
@@ -179,27 +259,15 @@
       );
 
       const rawPool = poolResponses.flat();
-      const ranked = rankClipPool(rawPool, seenClips);
-      const selected = ranked.slice(0, MAX_EMBEDDED_CLIPS);
-
-      for (const clip of selected) {
-        const card = document.createElement("div");
-        card.className = "card";
-        card.dataset.clipId = clip.id;
-        card.innerHTML = `
-          <h3>${clip.broadcaster_name} — ${clip.title}</h3>
-          <div class="meta">Views: ${clip.view_count} | ID: ${clip.id}</div>
-          <iframe src="${buildClipEmbedUrl(clip)}" allowfullscreen></iframe>
-        `;
-        grid.appendChild(card);
-        visibleClipIds.add(clip.id);
-        observer.observe(card);
-      }
+      rankedPool = rankClipPool(rawPool, seenClips);
+      renderPage(0);
 
       log("DONE", {
         poolSize: rawPool.length,
-        unseenRanked: ranked.length,
-        embedded: selected.length,
+        unseenRanked: rankedPool.length,
+        pageSize: MAX_EMBEDDED_CLIPS,
+        pages: Math.ceil(rankedPool.length / MAX_EMBEDDED_CLIPS),
+        lookbackDays: LOOKBACK_DAYS,
         parent: window.location.hostname
       });
     }
