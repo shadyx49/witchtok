@@ -8,14 +8,9 @@
     header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }
     h1 { margin: 0; font-size: 1.5rem; }
     .badge { font-size: 0.8rem; color: #bbb; background: #1d1d1d; border: 1px solid #333; padding: 0.3rem 0.65rem; border-radius: 999px; }
-    details.auth-panel { margin-top: 0.9rem; background: #171717; border: 1px solid #2e2e2e; border-radius: 8px; padding: 0.75rem 1rem; }
-    details.auth-panel > summary { cursor: pointer; font-weight: 600; color: #ccc; }
-    label { display: block; margin-top: 0.65rem; font-size: 0.88rem; color: #ccc; }
-    input { width: 100%; padding: 0.5rem; margin-top: 0.25rem; background: #1e1e1e; color: #fff; border: 1px solid #444; border-radius: 4px; box-sizing: border-box; }
     .row { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.9rem; align-items: center; }
     button { padding: 0.55rem 0.9rem; border: 0; border-radius: 4px; background: #9146ff; color: #fff; cursor: pointer; font-weight: 600; }
     button.secondary { background: #333; }
-    .notice { margin-top: 0.9rem; padding: 0.65rem 0.85rem; border-radius: 6px; background: #1b1826; border: 1px solid #593399; color: #e5d8ff; font-size: 0.9rem; display: none; }
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 1rem; margin-top: 1.25rem; }
     .card { background: #181818; border: 1px solid #333; border-radius: 8px; padding: 0.75rem; }
     .card h3 { margin: 0 0 0.4rem; font-size: 0.95rem; }
@@ -30,67 +25,39 @@
     <span id="historyBadge" class="badge">Seen clips: 0</span>
   </header>
 
-  <div id="firstTimeNotice" class="notice">
-    First-time setup: authorize once with Twitch to save your session locally.
-    <button id="quickAuthBtn" type="button" style="margin-left:0.6rem;">Authorize with Twitch</button>
-  </div>
-
-  <details id="authPanel" class="auth-panel">
-    <summary>Auth Settings (hidden once configured)</summary>
-    <label>Client ID
-      <input id="clientId" />
-    </label>
-    <label>Redirect URI
-      <input id="redirectUri" />
-    </label>
-    <label>User OAuth Token (no "Bearer " prefix)
-      <input id="token" type="password" />
-    </label>
-    <div class="row">
-      <button id="authBtn" type="button">1. Authorize (user:read:follows)</button>
-      <button id="forgetBtn" class="secondary" type="button">Forget Saved Auth</button>
-    </div>
-  </details>
-
   <div class="row">
-    <button id="loadClipsBtn" type="button">Fetch Followed Clips &amp; Embed</button>
+    <button id="reloadBtn" type="button">Reload Feed</button>
     <button id="markSeenBtn" class="secondary" type="button">Mark Loaded as Seen</button>
     <button id="clearHistoryBtn" class="secondary" type="button">Clear Seen History</button>
   </div>
 
   <div id="clipsGrid" class="grid"></div>
-  <pre id="out">Ready.</pre>
+  <pre id="out">Loading...</pre>
 
   <script>
-    const DEFAULT_CLIENT_ID = "nlissnjk9rgz5v7pi21jvhoegfuh3h";
-    const DEFAULT_REDIRECT_URI = "https://shadyx49.github.io/witchtok/twitch-test.html";
+    const CLIENT_ID = "nlissnjk9rgz5v7pi21jvhoegfuh3h";
     const AUTH_KEY = "witchtok_smoke_test_v1";
     const SEEN_KEY = "witchtok_seen_clips_v1";
+    const MAX_EMBEDDED_CLIPS = 6;
+    const CLIPS_PER_CHANNEL = 5;
+    const FOLLOWED_LIMIT = 20;
 
     const out = document.getElementById("out");
     const grid = document.getElementById("clipsGrid");
-    const authPanel = document.getElementById("authPanel");
-    const notice = document.getElementById("firstTimeNotice");
     const historyBadge = document.getElementById("historyBadge");
-    const clientIdEl = document.getElementById("clientId");
-    const redirectUriEl = document.getElementById("redirectUri");
-    const tokenEl = document.getElementById("token");
 
     const log = (label, data) => {
-      out.textContent = (out.textContent === "Ready." ? "" : out.textContent)
+      out.textContent = (out.textContent === "Loading..." ? "" : out.textContent)
         + `\n[${label}] ${typeof data === "string" ? data : JSON.stringify(data, null, 2)}`;
     };
 
-    const loadAuth = () => {
-      try { return JSON.parse(localStorage.getItem(AUTH_KEY) || "{}"); } catch { return {}; }
-    };
-    const saveAuth = () => {
-      localStorage.setItem(AUTH_KEY, JSON.stringify({
-        clientId: clientIdEl.value.trim() || DEFAULT_CLIENT_ID,
-        redirectUri: redirectUriEl.value.trim() || DEFAULT_REDIRECT_URI,
-        token: tokenEl.value.trim(),
-        autoRun: false
-      }));
+    const getSavedToken = () => {
+      try {
+        const saved = JSON.parse(localStorage.getItem(AUTH_KEY) || "{}");
+        return (saved.token || "").trim();
+      } catch {
+        return "";
+      }
     };
 
     const loadSeenSet = () => {
@@ -101,6 +68,7 @@
         return new Set();
       }
     };
+
     const saveSeenSet = (set) => {
       localStorage.setItem(SEEN_KEY, JSON.stringify([...set]));
       historyBadge.textContent = `Seen clips: ${set.size}`;
@@ -109,52 +77,17 @@
     let seenClips = loadSeenSet();
     saveSeenSet(seenClips);
 
-    const saved = loadAuth();
-    clientIdEl.value = saved.clientId || DEFAULT_CLIENT_ID;
-    redirectUriEl.value = saved.redirectUri || DEFAULT_REDIRECT_URI;
-    tokenEl.value = saved.token || "";
-    saveAuth();
-
-    [clientIdEl, redirectUriEl, tokenEl].forEach(el => el.addEventListener("input", saveAuth));
-
-    function startAuth() {
-      saveAuth();
-      const u = new URL("https://id.twitch.tv/oauth2/authorize");
-      u.searchParams.set("client_id", clientIdEl.value.trim() || DEFAULT_CLIENT_ID);
-      u.searchParams.set("redirect_uri", redirectUriEl.value.trim() || DEFAULT_REDIRECT_URI);
-      u.searchParams.set("response_type", "token");
-      u.searchParams.set("scope", "user:read:follows");
-      window.location.href = u.toString();
-    }
-
+    // Capture token if it arrives in the hash, without showing any auth UI
     if (window.location.hash.includes("access_token=")) {
       const tok = new URLSearchParams(window.location.hash.slice(1)).get("access_token");
       if (tok) {
-        tokenEl.value = tok;
-        saveAuth();
+        try {
+          const prev = JSON.parse(localStorage.getItem(AUTH_KEY) || "{}");
+          localStorage.setItem(AUTH_KEY, JSON.stringify({ ...prev, clientId: CLIENT_ID, token: tok }));
+        } catch {}
         history.replaceState(null, "", window.location.pathname + window.location.search);
-        log("OAUTH", "Captured and saved token.");
       }
     }
-
-    const syncAuthUi = () => {
-      const hasToken = Boolean(tokenEl.value.trim());
-      authPanel.open = !hasToken;
-      notice.style.display = hasToken ? "none" : "block";
-    };
-    syncAuthUi();
-
-    document.getElementById("authBtn").addEventListener("click", startAuth);
-    document.getElementById("quickAuthBtn").addEventListener("click", startAuth);
-
-    document.getElementById("forgetBtn").addEventListener("click", () => {
-      localStorage.removeItem(AUTH_KEY);
-      tokenEl.value = "";
-      clientIdEl.value = DEFAULT_CLIENT_ID;
-      redirectUriEl.value = DEFAULT_REDIRECT_URI;
-      syncAuthUi();
-      out.textContent = "Cleared saved auth.";
-    });
 
     const visibleClipIds = new Set();
     const observer = new IntersectionObserver((entries) => {
@@ -192,60 +125,64 @@
       return url.toString();
     }
 
-    document.getElementById("loadClipsBtn").addEventListener("click", async () => {
-      out.textContent = "";
+    // Pool clips across followed streamers, deduplicate, filter seen, and sort by view_count desc
+    function rankClipPool(clips, seenSet) {
+      const byId = new Map();
+      for (const clip of clips) {
+        if (!clip || !clip.id || seenSet.has(clip.id)) continue;
+        if (!byId.has(clip.id)) byId.set(clip.id, clip);
+      }
+      return [...byId.values()].sort((a, b) => (b.view_count || 0) - (a.view_count || 0));
+    }
+
+    async function loadFeed() {
+      out.textContent = "Loading...";
       grid.innerHTML = "";
       visibleClipIds.clear();
       observer.disconnect();
 
-      const cid = clientIdEl.value.trim() || DEFAULT_CLIENT_ID;
-      const tok = tokenEl.value.trim();
+      const tok = getSavedToken();
       if (!tok) {
-        syncAuthUi();
-        return log("AUTH", "No saved token. Authorize once above.");
+        out.textContent = "[ERR] No saved token found in localStorage.";
+        return;
       }
 
       const valRes = await fetch("https://id.twitch.tv/oauth2/validate", {
         headers: { Authorization: `OAuth ${tok}` }
       });
-      const valJson = await valRes.json();
+      const valJson = await valRes.json().catch(() => ({}));
       log(`VALIDATE ${valRes.status}`, valJson);
-      if (!valRes.ok || !valJson.user_id) {
-        tokenEl.value = "";
-        saveAuth();
-        syncAuthUi();
-        return;
-      }
+      if (!valRes.ok || !valJson.user_id) return;
 
-      const headers = { "Client-Id": cid, "Authorization": `Bearer ${tok}` };
+      const headers = { "Client-Id": CLIENT_ID, "Authorization": `Bearer ${tok}` };
       const folRes = await fetch(
-        `https://api.twitch.tv/helix/channels/followed?user_id=${encodeURIComponent(valJson.user_id)}&first=20`,
+        `https://api.twitch.tv/helix/channels/followed?user_id=${encodeURIComponent(valJson.user_id)}&first=${FOLLOWED_LIMIT}`,
         { headers }
       );
-      const folJson = await folRes.json();
+      const folJson = await folRes.json().catch(() => ({}));
       const channels = folJson.data || [];
       log("FOLLOWS", channels.map(c => c.broadcaster_login));
 
-      let embedded = 0;
-      let skippedSeen = 0;
+      const poolResponses = await Promise.all(
+        channels.map(async (ch) => {
+          const res = await fetch(
+            `https://api.twitch.tv/helix/clips?broadcaster_id=${encodeURIComponent(ch.broadcaster_id)}&first=${CLIPS_PER_CHANNEL}`,
+            { headers }
+          );
+          if (!res.ok) {
+            log(`CLIPS ${ch.broadcaster_login} ${res.status}`, await res.text().catch(() => ""));
+            return [];
+          }
+          const json = await res.json().catch(() => ({}));
+          return json.data || [];
+        })
+      );
 
-      for (const ch of channels) {
-        if (embedded >= 6) break;
-        const clipsRes = await fetch(
-          `https://api.twitch.tv/helix/clips?broadcaster_id=${encodeURIComponent(ch.broadcaster_id)}&first=5`,
-          { headers }
-        );
-        if (!clipsRes.ok) {
-          log(`CLIPS ${ch.broadcaster_login} ${clipsRes.status}`, await clipsRes.text());
-          continue;
-        }
-        const clipsJson = await clipsRes.json();
-        const clip = (clipsJson.data || []).find(c => !seenClips.has(c.id));
-        if (!clip) {
-          if ((clipsJson.data || []).length > 0) skippedSeen++;
-          continue;
-        }
+      const rawPool = poolResponses.flat();
+      const ranked = rankClipPool(rawPool, seenClips);
+      const selected = ranked.slice(0, MAX_EMBEDDED_CLIPS);
 
+      for (const clip of selected) {
         const card = document.createElement("div");
         card.className = "card";
         card.dataset.clipId = clip.id;
@@ -257,11 +194,18 @@
         grid.appendChild(card);
         visibleClipIds.add(clip.id);
         observer.observe(card);
-        embedded++;
       }
 
-      log("DONE", `Embedded ${embedded} unseen clip(s) (skipped ${skippedSeen} already-seen channel top-picks) with parent=${window.location.hostname}`);
-    });
+      log("DONE", {
+        poolSize: rawPool.length,
+        unseenRanked: ranked.length,
+        embedded: selected.length,
+        parent: window.location.hostname
+      });
+    }
+
+    document.getElementById("reloadBtn").addEventListener("click", loadFeed);
+    window.addEventListener("DOMContentLoaded", loadFeed);
   </script>
 </body>
 </html>
