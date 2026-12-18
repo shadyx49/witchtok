@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Twitch API Test (witchtok2)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 820px; margin: 2rem auto; padding: 0 1rem; background: #111; color: #eee; }
+    label { display: block; margin-top: 0.75rem; font-size: 0.9rem; color: #ccc; }
+    input { width: 100%; padding: 0.5rem; margin-top: 0.25rem; background: #1e1e1e; color: #fff; border: 1px solid #444; border-radius: 4px; box-sizing: border-box; }
+    .row { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 1rem; }
+    button { padding: 0.55rem 0.9rem; border: 0; border-radius: 4px; background: #9146ff; color: #fff; cursor: pointer; font-weight: 600; }
+    button.secondary { background: #333; }
+    pre { background: #181818; border: 1px solid #333; padding: 1rem; border-radius: 6px; overflow: auto; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>Twitch API Smoke Test</h1>
+
+  <label>Client ID
+    <input id="clientId" placeholder="nlissnjk9rgz5v7pi21jvhoegfuh3h" />
+  </label>
+
+  <label>Redirect URI (must match Twitch Developer Console character-for-character)
+    <input id="redirectUri" value="https://localhost:8000/twitch-test.html" />
+  </label>
+
+  <label>User OAuth Token (optional if using Authorize button; no "Bearer " prefix)
+    <input id="token" type="password" placeholder="" />
+  </label>
+
+  <div class="row">
+    <button id="authBtn" type="button">1. Authorize with Twitch (Implicit)</button>
+    <button id="runBtn" type="button">2. Run API Tests</button>
+    <button id="clearBtn" class="secondary" type="button">Clear</button>
+  </div>
+
+  <pre id="out">Ready.</pre>
+
+  <script>
+    const out = document.getElementById("out");
+    const clientIdEl = document.getElementById("clientId");
+    const redirectUriEl = document.getElementById("redirectUri");
+    const tokenEl = document.getElementById("token");
+
+    const log = (label, data) => {
+      const line = `[${label}] ${typeof data === "string" ? data : JSON.stringify(data, null, 2)}\n`;
+      out.textContent = (out.textContent === "Ready." ? "" : out.textContent) + line;
+    };
+
+    // Pick up #access_token=... after Twitch redirects back
+    if (window.location.hash.includes("access_token=")) {
+      const params = new URLSearchParams(window.location.hash.slice(1));
+      const tok = params.get("access_token");
+      if (tok) {
+        tokenEl.value = tok;
+        history.replaceState(null, "", window.location.pathname + window.location.search);
+        log("OAUTH", "Captured access_token from URL hash.");
+      }
+    }
+
+    document.getElementById("authBtn").addEventListener("click", () => {
+      const cid = clientIdEl.value.trim();
+      const redir = redirectUriEl.value.trim();
+      if (!cid) return log("ERR", "Enter Client ID first.");
+
+      const url = new URL("https://id.twitch.tv/oauth2/authorize");
+      url.searchParams.set("client_id", cid);
+      url.searchParams.set("redirect_uri", redir);
+      url.searchParams.set("response_type", "token");
+      url.searchParams.set("scope", "user:read:follows");
+      window.location.href = url.toString();
+    });
+
+    document.getElementById("clearBtn").addEventListener("click", () => {
+      out.textContent = "";
+    });
+
+    document.getElementById("runBtn").addEventListener("click", async () => {
+      out.textContent = "";
+      const cid = clientIdEl.value.trim();
+      const tok = tokenEl.value.trim();
+      if (!cid || !tok) return log("ERR", "Client ID and User OAuth Token are required.");
+
+      // 1. Validate token
+      const valRes = await fetch("https://id.twitch.tv/oauth2/validate", {
+        headers: { Authorization: `OAuth ${tok}` }
+      });
+      const valJson = await valRes.json().catch(() => ({}));
+      log(`VALIDATE ${valRes.status}`, valJson);
+      if (!valRes.ok) return;
+
+      const helixHeaders = {
+        "Client-Id": cid,
+        "Authorization": `Bearer ${tok}`
+      };
+
+      // 2. Test /helix/users (authenticated user + twitchdev)
+      const userId = valJson.user_id;
+      const usersUrl = userId
+        ? `https://api.twitch.tv/helix/users?id=${encodeURIComponent(userId)}&login=twitchdev`
+        : "https://api.twitch.tv/helix/users?login=twitchdev";
+      const usersRes = await fetch(usersUrl, { headers: helixHeaders });
+      log(`USERS ${usersRes.status}`, await usersRes.json().catch(() => ({})));
+
+      // 3. Test /helix/channels/followed
+      if (userId) {
+        const folRes = await fetch(
+          `https://api.twitch.tv/helix/channels/followed?user_id=${encodeURIComponent(userId)}&first=20`,
+          { headers: helixHeaders }
+        );
+        const folJson = await folRes.json().catch(() => ({}));
+        const names = (folJson.data || []).map(c => c.broadcaster_login);
+        log(`FOLLOWS ${folRes.status}`, { count: names.length, channels: names });
+      }
+    });
+  </script>
+</body>
+</html>
