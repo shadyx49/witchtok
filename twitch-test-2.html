@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Twitch Followed Clips Embed Smoke Test</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 980px; margin: 2rem auto; padding: 0 1rem; background: #111; color: #eee; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }
+    h1 { margin: 0; font-size: 1.5rem; }
+    .badge { font-size: 0.8rem; color: #bbb; background: #1d1d1d; border: 1px solid #333; padding: 0.3rem 0.65rem; border-radius: 999px; }
+    .row { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.9rem; align-items: center; }
+    button { padding: 0.55rem 0.9rem; border: 0; border-radius: 4px; background: #9146ff; color: #fff; cursor: pointer; font-weight: 600; }
+    button.secondary { background: #333; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 1rem; margin-top: 1.25rem; }
+    .card { background: #181818; border: 1px solid #333; border-radius: 8px; padding: 0.75rem; }
+    .card h3 { margin: 0 0 0.4rem; font-size: 0.95rem; }
+    .meta { font-size: 0.8rem; color: #aaa; margin-bottom: 0.5rem; }
+    iframe { width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: 4px; background: #000; }
+    .pager { display: flex; justify-content: center; align-items: center; gap: 1rem; margin-top: 1.5rem; }
+    .pager button { font-size: 1.1rem; padding: 0.45rem 1rem; }
+    .pager-info { font-size: 0.9rem; color: #ccc; min-width: 120px; text-align: center; }
+    pre { background: #181818; border: 1px solid #333; padding: 1rem; border-radius: 6px; overflow: auto; white-space: pre-wrap; margin-top: 1rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Twitch Followed Clips Embed Smoke Test</h1>
+    <span id="historyBadge" class="badge">Seen clips: 0</span>
+  </header>
+
+  <div class="row">
+    <button id="reloadBtn" type="button">Reload Feed</button>
+    <button id="markSeenBtn" class="secondary" type="button">Mark Loaded as Seen</button>
+    <button id="clearHistoryBtn" class="secondary" type="button">Clear Seen History</button>
+  </div>
+
+  <div id="clipsGrid" class="grid"></div>
+
+  <nav class="pager" aria-label="Clip pages">
+    <button id="prevPageBtn" class="secondary" type="button" disabled aria-label="Previous page">&#8592;</button>
+    <span id="pageInfo" class="pager-info">Page 0 / 0</span>
+    <button id="nextPageBtn" type="button" disabled aria-label="Next page">&#8594;</button>
+  </nav>
+
+  <pre id="out">Loading...</pre>
+
+  <script>
+    const CLIENT_ID = "nlissnjk9rgz5v7pi21jvhoegfuh3h";
+    const AUTH_KEY = "witchtok_smoke_test_v1";
+    const SEEN_KEY = "witchtok_seen_clips_v1";
+    const FOLLOWS_CACHE_KEY = "witchtok_follows_cache_v1";
+    const LIVE_HISTORY_KEY = "witchtok_live_history_v1";
+
+    const MAX_EMBEDDED_CLIPS = 8;
+    const CLIPS_PER_CHANNEL = 6;
+    const MAX_FOLLOWED_PAGES = 5;       // up to 500 followed channels
+    const CLIP_BATCH_CHANNELS = 45;     // channels sent to /helix/clips per reload
+    const MAX_CONCURRENCY = 6;
+    const MAX_PER_CREATOR_PER_PAGE = 2;
+    const SCORE_GRAVITY = 1;
+    const LOOKBACK_DAYS = 365;
+    const FOLLOWS_TTL_MS = 12 * 60 * 60 * 1000;
+
+    const out = document.getElementById("out");
+    const grid = document.getElementById("clipsGrid");
+    const historyBadge = document.getElementById("historyBadge");
+    const prevPageBtn = document.getElementById("prevPageBtn");
+    const nextPageBtn = document.getElementById("nextPageBtn");
+    const pageInfo = document.getElementById("pageInfo");
+
+    let rankedPool = [];
+    let currentPage = 0;
+
+    const log = (label, data) => {
+      out.textContent = (out.textContent === "Loading..." ? "" : out.textContent)
+        + `\n[${label}] ${typeof data === "string" ? data : JSON.stringify(data, null, 2)}`;
+    };
+
+    const readJson = (key, fallback) => {
+      try {
+        const raw = localStorage.getItem(key);
+        return raw ? JSON.parse(raw) : fallback;
+      } catch {
+        return fallback;
+      }
+    };
+
+    const writeJson = (key, value) => {
+      try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
+    };
+
+    const getSavedToken = () => (readJson(AUTH_KEY, {}).token || "").trim();
+
+    const loadSeenSet = () => {
+      const arr = readJson(SEEN_KEY, []);
+      return new Set(Array.isArray(arr) ? arr : []);
+    };
+
+    const saveSeenSet = (set) => {
+      writeJson(SEEN_KEY, [...set]);
+      historyBadge.textContent = `Seen clips: ${set.size}`;
+    };
+
+    let seenClips = loadSeenSet();
+    saveSeenSet(seenClips);
+
+    if (window.location.hash.includes("access_token=")) {
+      const tok = new URLSearchParams(window.location.hash.slice(1)).get("access_token");
+      if (tok) {
+        const prev = readJson(AUTH_KEY, {});
+        writeJson(AUTH_KEY, { ...prev, clientId: CLIENT_ID, token: tok });
+        history.replaceState(null, "", window.location.pathname + window.location.search);
+      }
+    }
+
+    const visibleClipIds = new Set();
+    const observer = new IntersectionObserver((entries) => {
+      let changed = false;
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          const id = entry.target.dataset.clipId;
+          if (id && !seenClips.has(id)) {
+            seenClips.add(id);
+            changed = true;
+          }
+        }
+      }
+      if (changed) saveSeenSet(seenClips);
+    }, { threshold: 0.5 });
+
+    document.getElementById("markSeenBtn").addEventListener("click", () => {
+      for (const id of visibleClipIds) seenClips.add(id);
+      saveSeenSet(seenClips);
+      log("HISTORY", `Marked ${visibleClipIds.size} loaded clip(s) as seen.`);
+    });
+
+    document.getElementById("clearHistoryBtn").addEventListener("click", () => {
+      seenClips = new Set();
+      saveSeenSet(seenClips);
+      out.textContent = "Cleared seen clip history.";
+      loadFeed();
+    });
+
+    function buildClipEmbedUrl(clip) {
+      const parent = window.location.hostname;
+      const url = new URL(clip.embed_url || "https://clips.twitch.tv/embed");
+      if (!clip.embed_url) url.searchParams.set("clip", clip.id);
+      url.searchParams.set("parent", parent);
+      url.searchParams.set("autoplay", "false");
+      return url.toString();
+    }
+
+    async function fetchAllFollowed(userId, headers) {
+      const cached = readJson(FOLLOWS_CACHE_KEY, null);
+      if (cached && cached.userId === userId && (Date.now() - cached.ts) < FOLLOWS_TTL_MS && Array.isArray(cached.channels)) {
+        return cached.channels;
+      }
+
+      const channels = [];
+      let cursor = null;
+      for (let page = 0; page < MAX_FOLLOWED_PAGES; page++) {
+        const params = new URLSearchParams({ user_id: userId, first: "100" });
+        if (cursor) params.set("after", cursor);
+
+        const res = await fetch(`https://api.twitch.tv/helix/channels/followed?${params}`, { headers });
+        if (!res.ok) {
+          log(`FOLLOWS ${res.status}`, await res.text().catch(() => ""));
+          break;
+        }
+        const json = await res.json().catch(() => ({}));
+        for (const ch of json.data || []) {
+          channels.push({
+            broadcaster_id: ch.broadcaster_id,
+            broadcaster_login: ch.broadcaster_login,
+            broadcaster_name: ch.broadcaster_name,
+            followed_at: Date.parse(ch.followed_at || "") || 0
+          });
+        }
+        cursor = json.pagination?.cursor || null;
+        if (!cursor) break;
+      }
+
+      writeJson(FOLLOWS_CACHE_KEY, { userId, ts: Date.now(), channels });
+      return channels;
+    }
+
+    async function fetchFollowedLiveStreams(userId, headers) {
+      const liveMap = new Map();
+      let cursor = null;
+
+      for (let page = 0; page < 3; page++) {
+        const params = new URLSearchParams({ user_id: userId, first: "100" });
+        if (cursor) params.set("after", cursor);
+
+        const res = await fetch(`https://api.twitch.tv/helix/streams/followed?${params}`, { headers });
+        if (!res.ok) {
+          log(`STREAMS_FOLLOWED ${res.status}`, await res.text().catch(() => ""));
+          break;
+        }
+        const json = await res.json().catch(() => ({}));
+        for (const s of json.data || []) {
+          liveMap.set(s.user_id, {
+            startedAt: Date.parse(s.started_at || "") || 0,
+            viewers: s.viewer_count || 0
+          });
+        }
+        cursor = json.pagination?.cursor || null;
+        if (!cursor) break;
+      }
+
+      return liveMap;
+    }
+
+    function buildLiveFirstOfflineRecentPool(channels, liveMap) {
+      const now = Date.now();
+      const liveHistory = readJson(LIVE_HISTORY_KEY, {});
+
+      // Record current live timestamps so offline channels approximate "most recently live/offline"
+      for (const [userId, info] of liveMap.entries()) {
+        liveHistory[userId] = Math.max(liveHistory[userId] || 0, info.startedAt || now, now);
+      }
+      writeJson(LIVE_HISTORY_KEY, liveHistory);
+
+      const enriched = channels.map((ch) => {
+        const live = liveMap.get(ch.broadcaster_id) || null;
+        const lastSeenLiveAt = liveHistory[ch.broadcaster_id] || 0;
+        return {
+          ...ch,
+          isLive: Boolean(live),
+          liveStartedAt: live ? live.startedAt : 0,
+          lastSeenLiveAt
+        };
+      });
+
+      const liveList = enriched
+        .filter((c) => c.isLive)
+        .sort((a, b) => b.liveStartedAt - a.liveStartedAt);
+
+      const offlineList = enriched
+        .filter((c) => !c.isLive)
+        .sort((a, b) => {
+          if (b.lastSeenLiveAt !== a.lastSeenLiveAt) return b.lastSeenLiveAt - a.lastSeenLiveAt;
+          return b.followed_at - a.followed_at;
+        });
+
+      return [...liveList, ...offlineList];
+    }
+
+    async function mapWithConcurrency(items, limit, worker) {
+      const results = new Array(items.length);
+      let nextIndex = 0;
+
+      async function runWorker() {
+        while (nextIndex < items.length) {
+          const i = nextIndex++;
+          results[i] = await worker(items[i], i);
+        }
+      }
+
+      await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runWorker));
+      return results;
+    }
+
+    function scoreClip(clip, gravity = SCORE_GRAVITY) {
+      const views = Math.max(0, clip.view_count || 0);
+      const createdMs = Date.parse(clip.created_at || "");
+      const ageHours = Number.isFinite(createdMs) ? Math.max(0, (Date.now() - createdMs) / 36e5) : 720;
+      const base = Math.log10(views + 1) / Math.pow(ageHours + 2, gravity);
+      const poolBonus = clip._poolRankBonus || 1;
+      return base * poolBonus;
+    }
+
+    function rankAndDiversify(clips, seenSet, maxPerCreator = MAX_PER_CREATOR_PER_PAGE) {
+      const deduped = new Map();
+      for (const clip of clips) {
+        if (!clip?.id || seenSet.has(clip.id)) continue;
+        if (!deduped.has(clip.id)) deduped.set(clip.id, clip);
+      }
+
+      const sorted = [...deduped.values()].sort((a, b) => scoreClip(b) - scoreClip(a));
+
+      const buckets = new Map();
+      for (const clip of sorted) {
+        const key = clip.broadcaster_id || clip.broadcaster_login || "unknown";
+        if (!buckets.has(key)) buckets.set(key, []);
+        buckets.get(key).push(clip);
+      }
+
+      const result = [];
+      let added = true;
+      while (added) {
+        added = false;
+        for (const list of buckets.values()) {
+          if (!list.length) continue;
+          const next = list[0];
+          const key = next.broadcaster_id || next.broadcaster_login || "unknown";
+          const used = result.filter((x) => (x.broadcaster_id || x.broadcaster_login || "unknown") === key).length;
+          if (used < maxPerCreator) {
+            result.push(list.shift());
+            added = true;
+          }
+        }
+      }
+      for (const list of buckets.values()) result.push(...list);
+      return result;
+    }
+
+    function renderPage(pageIndex) {
+      const totalPages = Math.max(1, Math.ceil(rankedPool.length / MAX_EMBEDDED_CLIPS));
+      currentPage = Math.max(0, Math.min(pageIndex, totalPages - 1));
+
+      grid.innerHTML = "";
+      visibleClipIds.clear();
+      observer.disconnect();
+
+      if (rankedPool.length === 0) {
+        pageInfo.textContent = "Page 0 / 0";
+        prevPageBtn.disabled = true;
+        nextPageBtn.disabled = true;
+        grid.innerHTML = `<div class="card"><h3>No unseen clips in current pool</h3><div class="meta">Try Reload Feed or Clear Seen History.</div></div>`;
+        return;
+      }
+
+      const start = currentPage * MAX_EMBEDDED_CLIPS;
+      const pageClips = rankedPool.slice(start, start + MAX_EMBEDDED_CLIPS);
+
+      for (const clip of pageClips) {
+        const s = scoreClip(clip).toFixed(4);
+        const statusTag = clip._isLive ? "LIVE" : "OFFLINE";
+        const card = document.createElement("div");
+        card.className = "card";
+        card.dataset.clipId = clip.id;
+        card.innerHTML = `
+          <h3>${clip.broadcaster_name} — ${clip.title}</h3>
+          <div class="meta">[${statusTag}] Score: ${s} | Views: ${clip.view_count} | ID: ${clip.id}</div>
+          <iframe src="${buildClipEmbedUrl(clip)}" allowfullscreen></iframe>
+        `;
+        grid.appendChild(card);
+        visibleClipIds.add(clip.id);
+        observer.observe(card);
+      }
+
+      pageInfo.textContent = `Page ${currentPage + 1} / ${totalPages}`;
+      prevPageBtn.disabled = currentPage === 0;
+      nextPageBtn.disabled = currentPage >= totalPages - 1;
+    }
+
+    prevPageBtn.addEventListener("click", () => {
+      renderPage(currentPage - 1);
+      grid.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+
+    nextPageBtn.addEventListener("click", () => {
+      renderPage(currentPage + 1);
+      grid.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+
+    async function loadFeed() {
+      out.textContent = "Loading...";
+      grid.innerHTML = "";
+      rankedPool = [];
+      currentPage = 0;
+      prevPageBtn.disabled = true;
+      nextPageBtn.disabled = true;
+      pageInfo.textContent = "Loading...";
+
+      const tok = getSavedToken();
+      if (!tok) {
+        out.textContent = "[ERR] No saved token found in localStorage.";
+        pageInfo.textContent = "Page 0 / 0";
+        return;
+      }
+
+      const valRes = await fetch("https://id.twitch.tv/oauth2/validate", {
+        headers: { Authorization: `OAuth ${tok}` }
+      });
+      const valJson = await valRes.json().catch(() => ({}));
+      log(`VALIDATE ${valRes.status}`, valJson);
+      if (!valRes.ok || !valJson.user_id) return;
+
+      const headers = { "Client-Id": CLIENT_ID, "Authorization": `Bearer ${tok}` };
+
+      const [followedChannels, liveMap] = await Promise.all([
+        fetchAllFollowed(valJson.user_id, headers),
+        fetchFollowedLiveStreams(valJson.user_id, headers)
+      ]);
+
+      const orderedPool = buildLiveFirstOfflineRecentPool(followedChannels, liveMap);
+      const batchChannels = orderedPool.slice(0, CLIP_BATCH_CHANNELS);
+      const startedAt = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
+
+      const poolResponses = await mapWithConcurrency(batchChannels, MAX_CONCURRENCY, async (ch, idx) => {
+        const url = `https://api.twitch.tv/helix/clips?broadcaster_id=${encodeURIComponent(ch.broadcaster_id)}&first=${CLIPS_PER_CHANNEL}&started_at=${encodeURIComponent(startedAt)}`;
+        let res = await fetch(url, { headers });
+        if (res.status === 429) {
+          await new Promise((r) => setTimeout(r, 1200));
+          res = await fetch(url, { headers });
+        }
+        if (!res.ok) {
+          log(`CLIPS ${ch.broadcaster_login} ${res.status}`, await res.text().catch(() => ""));
+          return [];
+        }
+        const json = await res.json().catch(() => ({}));
+        const poolRankBonus = ch.isLive ? 1.2 : Math.max(0.95, 1.1 - idx * 0.002);
+        return (json.data || []).map((clip) => ({
+          ...clip,
+          _isLive: ch.isLive,
+          _poolRankBonus: poolRankBonus
+        }));
+      });
+
+      const rawPool = poolResponses.flat();
+      rankedPool = rankAndDiversify(rawPool, seenClips, MAX_PER_CREATOR_PER_PAGE);
+      renderPage(0);
+
+      log("DONE", {
+        followedTotal: followedChannels.length,
+        liveNow: liveMap.size,
+        batchChannels: batchChannels.length,
+        rawClips: rawPool.length,
+        unseenRanked: rankedPool.length,
+        pages: Math.ceil(rankedPool.length / MAX_EMBEDDED_CLIPS),
+        parent: window.location.hostname
+      });
+    }
+
+    document.getElementById("reloadBtn").addEventListener("click", loadFeed);
+    window.addEventListener("DOMContentLoaded", loadFeed);
+  </script>
+</body>
+</html>
